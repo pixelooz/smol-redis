@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::{fmt::Display, io::Cursor};
 
 use anyhow::{Context, anyhow};
 use bytes::{Buf, Bytes, BytesMut};
@@ -38,6 +38,13 @@ impl From<anyhow::Error> for Error {
     }
 }
 
+impl Error {
+    /// Wrapper around `Other(...)` boilerplate.
+    fn other(msg: impl Display) -> Self {
+        Error::Other(anyhow!("{msg}"))
+    }
+}
+
 impl Frame {
     /// Validates that a complete RESP2 frame is available starting at `src.position()`
     /// without allocating any `String`, `Vec`, or `Bytes`.
@@ -63,7 +70,35 @@ impl Frame {
     ///   - `len >= 0`  -> recursively call `Frame::check(src)` `len` times.
     /// - Any other prefix byte -> `Error::Other`.
     pub fn check(src: &mut Cursor<&[u8]>) -> Result<(), Error> {
-        todo!("match get_u8(src)? and validate frame structure without allocating")
+        match get_u8(src)? {
+            b'+' | b'-' => _ = get_line(src)?,
+            b':' => _ = get_decimal(src)?,
+            b'$' => {
+                match get_decimal(src)? {
+                    len if len < -1 => return Err(Error::other("invalid payload")),
+                    -1 => return expect_crlf(src),
+                    len if len >= 0 => {
+                        skip(src, usize::try_from(len).unwrap())?;
+                        return expect_crlf(src);
+                    }
+                    _ => unreachable!("how did we even get here?"),
+                };
+            }
+            b'*' => {
+                match get_decimal(src)? {
+                    len if len < -1 => return Err(Error::other("invalid payload")),
+                    -1 => return expect_crlf(src),
+                    len if len >= 0 => {
+                        for _ in 0..len {
+                            Self::check(src)?
+                        }
+                    }
+                    _ => unreachable!("how did we even get here?"),
+                };
+            }
+            _ => return Err(Error::other("unsupported type")),
+        }
+        Ok(())
     }
 
     /// Parses one complete RESP2 frame starting at `src.position()`.
@@ -136,13 +171,17 @@ fn get_line<'a>(src: &mut Cursor<&'a [u8]>) -> Result<&'a [u8], Error> {
 fn get_decimal(src: &mut Cursor<&[u8]>) -> Result<i64, Error> {
     let line = get_line(src)?;
     let utf_8 = str::from_utf8(line).context("input not utf-8")?;
-    utf_8.parse::<i64>().map_err(|err| Error::Other(anyhow!("not valid i64")))
+    utf_8.parse::<i64>().map_err(|err| Error::other("not valid i64: {err}"))
 }
 
 /// Advances `src` by `n` bytes if at least `n` bytes remain; otherwise returns
 /// `Error::Incomplete` without advancing.
 fn skip(src: &mut Cursor<&[u8]>, n: usize) -> Result<(), Error> {
-    todo!()
+    if src.remaining() < n {
+        return Err(Error::Incomplete);
+    }
+    src.advance(n);
+    Ok(())
 }
 
 /// Verifies that the next 2 bytes in `src` are `b"\r\n"` and consumes them.
@@ -151,7 +190,18 @@ fn skip(src: &mut Cursor<&[u8]>, n: usize) -> Result<(), Error> {
 /// - `Error::Incomplete` if fewer than 2 bytes remain.
 /// - `Error::Other` if 2+ bytes remain but are not `b"\r\n"`.
 fn expect_crlf(src: &mut Cursor<&[u8]>) -> Result<(), Error> {
-    todo!()
+    let curr_pos = usize::try_from(src.position()).context("'src' position larger than usize")?;
+    let slice = src.get_ref();
+    match src.remaining() {
+        0..=1 => {
+            return Err(Error::Incomplete);
+        }
+        2 if slice[curr_pos..=curr_pos + 1] == *b"\r\n" => {
+            src.advance(2);
+        }
+        _ => return Err(Error::other(format!("expected crlf; found: {:?}", &slice[curr_pos..2]))),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
