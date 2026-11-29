@@ -1,7 +1,7 @@
 use std::{fmt::Display, io::Cursor};
 
 use anyhow::{Context, anyhow};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 /// A single RESP2 protocol Frame. A Frame is a single discrete unit of data transmitted between
 /// the server and the client.
@@ -76,7 +76,7 @@ impl Frame {
             b'$' => {
                 match get_decimal(src)? {
                     len if len < -1 => return Err(Error::other("invalid payload")),
-                    -1 => return expect_crlf(src),
+                    -1 => {}
                     len if len >= 0 => {
                         skip(src, usize::try_from(len).unwrap())?;
                         return expect_crlf(src);
@@ -86,7 +86,7 @@ impl Frame {
             }
             b'*' => match get_decimal(src)? {
                 len if len < -1 => return Err(Error::other("invalid payload")),
-                -1 => return expect_crlf(src),
+                -1 => {}
                 len if len >= 0 => {
                     for _ in 0..len {
                         Self::check(src)?;
@@ -128,10 +128,7 @@ impl Frame {
             }
             b'$' => match get_decimal(src)? {
                 len if len < -1 => Err(Error::other("invalid payload")),
-                -1 => {
-                    expect_crlf(src)?; // We just need to verify and consume \r\n.
-                    Ok(Frame::Null)
-                }
+                -1 => Ok(Frame::Null),
                 len if len >= 0 => {
                     let len = usize::try_from(len).expect("should be valid usize");
                     if src.remaining() < len {
@@ -147,10 +144,7 @@ impl Frame {
             },
             b'*' => match get_decimal(src)? {
                 len if len < -1 => Err(Error::other("invalid payload")),
-                -1 => {
-                    expect_crlf(src)?; // We just need to verify and consume \r\n.
-                    Ok(Frame::Null)
-                }
+                -1 => Ok(Frame::Null),
                 len if len >= 0 => {
                     let len = usize::try_from(len).expect("should be valid usize");
                     let mut frames = Vec::with_capacity(len);
@@ -175,7 +169,42 @@ impl Frame {
     /// - `Bulk(b)`    -> `${b.len()}\r\n{b}\r\n`
     /// - `Array(v)`   -> `*{v.len()}\r\n` followed by `item.encode(dst)` for each item
     pub fn encode(&self, dst: &mut BytesMut) {
-        todo!("append RESP2 wire representation into dst")
+        match self {
+            Frame::Array(frames) => {
+                let len = frames.len().to_string();
+                dst.put_u8(b'*');
+                dst.put_slice(len.as_bytes());
+                dst.put_slice(b"\r\n");
+                for frame in frames {
+                    frame.encode(dst);
+                }
+            }
+            Frame::Null => dst.put_slice(b"$-1\r\n"),
+            Frame::Simple(data) => {
+                dst.put_u8(b'+');
+                dst.put_slice(data.as_bytes());
+                dst.put_slice(b"\r\n");
+            }
+            Frame::Error(data) => {
+                dst.put_u8(b'-');
+                dst.put_slice(data.as_bytes());
+                dst.put_slice(b"\r\n");
+            }
+            Frame::Integer(data) => {
+                let data = data.to_string();
+                dst.put_u8(b':');
+                dst.put_slice(data.as_bytes());
+                dst.put_slice(b"\r\n");
+            }
+            Frame::Bulk(bytes) => {
+                let len = bytes.len().to_string();
+                dst.put_u8(b'$');
+                dst.put_slice(len.as_bytes());
+                dst.put_slice(b"\r\n");
+                dst.put_slice(bytes);
+                dst.put_slice(b"\r\n");
+            }
+        }
     }
 }
 
