@@ -84,18 +84,16 @@ impl Frame {
                     _ => unreachable!("how did we even get here?"),
                 };
             }
-            b'*' => {
-                match get_decimal(src)? {
-                    len if len < -1 => return Err(Error::other("invalid payload")),
-                    -1 => return expect_crlf(src),
-                    len if len >= 0 => {
-                        for _ in 0..len {
-                            Self::check(src)?
-                        }
+            b'*' => match get_decimal(src)? {
+                len if len < -1 => return Err(Error::other("invalid payload")),
+                -1 => return expect_crlf(src),
+                len if len >= 0 => {
+                    for _ in 0..len {
+                        Self::check(src)?;
                     }
-                    _ => unreachable!("how did we even get here?"),
-                };
-            }
+                }
+                _ => unreachable!("how did we even get here?"),
+            },
             _ => return Err(Error::other("unsupported type")),
         }
         Ok(())
@@ -112,7 +110,59 @@ impl Frame {
     ///   advance past the payload, and verify + consume the trailing `\r\n`.
     ///   Do NOT use `get_line` for bulk payloads because payloads may contain `\r\n`.
     pub fn parse(src: &mut Cursor<&[u8]>) -> Result<Frame, Error> {
-        todo!("match get_u8(src)? and construct the corresponding Frame variant")
+        match get_u8(src)? {
+            ident @ (b'+' | b'-') => {
+                let line = get_line(src)?;
+                let Ok(valid_str) = str::from_utf8(line) else {
+                    return Err(Error::other("not valid utf-8"));
+                };
+                if ident == b'+' {
+                    Ok(Frame::Simple(valid_str.into()))
+                } else {
+                    Ok(Frame::Error(valid_str.into()))
+                }
+            }
+            b':' => {
+                let decimal = get_decimal(src)?;
+                Ok(Frame::Integer(decimal))
+            }
+            b'$' => match get_decimal(src)? {
+                len if len < -1 => Err(Error::other("invalid payload")),
+                -1 => {
+                    expect_crlf(src)?; // We just need to verify and consume \r\n.
+                    Ok(Frame::Null)
+                }
+                len if len >= 0 => {
+                    let len = usize::try_from(len).expect("should be valid usize");
+                    if src.remaining() < len {
+                        return Err(Error::Incomplete);
+                    }
+                    let slice = &src.chunk()[..len];
+                    let bulk = Bytes::copy_from_slice(slice);
+                    src.advance(len);
+                    expect_crlf(src)?;
+                    Ok(Frame::Bulk(bulk))
+                }
+                _ => unreachable!("how did we even get here?"),
+            },
+            b'*' => match get_decimal(src)? {
+                len if len < -1 => Err(Error::other("invalid payload")),
+                -1 => {
+                    expect_crlf(src)?; // We just need to verify and consume \r\n.
+                    Ok(Frame::Null)
+                }
+                len if len >= 0 => {
+                    let len = usize::try_from(len).expect("should be valid usize");
+                    let mut frames = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        frames.push(Self::parse(src)?);
+                    }
+                    Ok(Frame::Array(frames))
+                }
+                _ => unreachable!("how did we even get here?"),
+            },
+            _ => Err(Error::other("unsupported type")),
+        }
     }
 
     /// Serializes this frame into RESP2 wire format, appending directly to `dst`.
@@ -190,16 +240,15 @@ fn skip(src: &mut Cursor<&[u8]>, n: usize) -> Result<(), Error> {
 /// - `Error::Incomplete` if fewer than 2 bytes remain.
 /// - `Error::Other` if 2+ bytes remain but are not `b"\r\n"`.
 fn expect_crlf(src: &mut Cursor<&[u8]>) -> Result<(), Error> {
-    let curr_pos = usize::try_from(src.position()).context("'src' position larger than usize")?;
-    let slice = src.get_ref();
-    match src.remaining() {
+    let slice = src.chunk();
+    match slice.len() {
         0..=1 => {
             return Err(Error::Incomplete);
         }
-        2 if slice[curr_pos..=curr_pos + 1] == *b"\r\n" => {
+        2.. if slice[0..2] == *b"\r\n" => {
             src.advance(2);
         }
-        _ => return Err(Error::other(format!("expected crlf; found: {:?}", &slice[curr_pos..2]))),
+        _ => return Err(Error::other(format!("expected crlf; found: {:?}", &slice[0..2]))),
     }
     Ok(())
 }
