@@ -1,8 +1,13 @@
-use anyhow::Result;
-use bytes::BytesMut;
+use std::io::Cursor;
+
+use anyhow::Context;
+use bytes::{Buf, BytesMut};
 use tokio::net::TcpStream;
 
-use crate::frame::Frame;
+use crate::{
+    bail_other,
+    frame::{Error, Frame},
+};
 
 /// Initial capacity (4 KiB) for both read and write buffers.
 const DEFAULT_BUF_CAPACITY: usize = 4 * 1024;
@@ -17,8 +22,8 @@ pub const DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
 /// frame encoding avoids per-field syscalls.
 pub struct Connection {
     stream: TcpStream,
-    read_buf: BytesMut,
-    write_buf: BytesMut,
+    write_buffer: BytesMut,
+    read_buffer: BytesMut,
     max_frame_size: usize,
 }
 
@@ -36,7 +41,12 @@ impl Connection {
     /// incomplete prefix of length `>= max_frame_size`, causes [`read_frame`]
     /// to return an error.
     pub fn with_max_frame_size(stream: TcpStream, max_frame_size: usize) -> Self {
-        todo!("initialize Connection with stream, read_buf, write_buf, and max_frame_size")
+        Self {
+            stream,
+            write_buffer: BytesMut::with_capacity(DEFAULT_BUF_CAPACITY),
+            read_buffer: BytesMut::with_capacity(DEFAULT_BUF_CAPACITY),
+            max_frame_size,
+        }
     }
 
     /// Reads and decodes the next RESP2 [`Frame`] from the connection.
@@ -55,7 +65,7 @@ impl Connection {
     /// This method is cancel-safe. If dropped while pending (e.g., in a
     /// `tokio::select!` branch), all bytes already read from the socket remain
     /// intact in `self.read_buf` for the next call.
-    pub async fn read_frame(&mut self) -> Result<Option<Frame>> {
+    pub async fn read_frame(&mut self) -> Result<Option<Frame>, Error> {
         todo!(
             "loop: parse_frame() first; guard incomplete len >= max_frame_size; \
              read_buf from stream; handle EOF (clean vs mid-frame)"
@@ -68,7 +78,7 @@ impl Connection {
     /// # Cancellation Safety
     /// This method is **not** cancel-safe: dropping it after a partial socket
     /// write may leave a truncated frame on the wire.
-    pub async fn write_frame(&mut self, frame: &Frame) -> Result<()> {
+    pub async fn write_frame(&mut self, frame: &Frame) -> Result<(), Error> {
         todo!("clear write_buf, encode frame into write_buf, write_all_buf, flush")
     }
 
@@ -80,8 +90,23 @@ impl Connection {
     /// - `Ok(None)`: Buffer contains an incomplete frame prefix; caller must
     ///   read more bytes.
     /// - `Err(_)`: Protocol error or complete frame exceeding `max_frame_size`.
-    fn parse_frame(&mut self) -> Result<Option<Frame>> {
-        todo!("use Cursor over read_buf with Frame::check + length guard + Frame::parse + advance")
+    fn parse_frame(&mut self) -> Result<Option<Frame>, Error> {
+        let mut cursor = Cursor::new(&self.read_buffer[..]);
+        match Frame::check(&mut cursor) {
+            Err(Error::Other(err)) => return Err(err.into()),
+            Err(Error::Incomplete) => return Ok(None),
+            Ok(_) => {}
+        }
+        let length = usize::try_from(cursor.position()).context("cursor position overflow")?;
+        if self.max_frame_size < length {
+            bail_other!("packet length exceeds max length")
+        }
+        cursor.set_position(0);
+        let frame = Frame::parse(&mut cursor)?;
+        // cursors from parse and check should arrive at the same location.
+        debug_assert_eq!(cursor.position(), u64::try_from(length).context("failed conversion")?);
+        self.read_buffer.advance(length);
+        Ok(Some(frame))
     }
 }
 
@@ -104,8 +129,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let (client, (server, _)) =
-            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let (client, (server, _)) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
         client.set_nodelay(true).unwrap();
 
         (Connection::with_max_frame_size(server, max_frame_size), client)
@@ -208,14 +232,8 @@ mod tests {
         // Both must succeed because each individual frame is <= 16 bytes.
         client.write_all(b"+1234567890123\r\n+abcdefghijklm\r\n").await.unwrap();
 
-        assert_eq!(
-            conn.read_frame().await.unwrap(),
-            Some(Frame::Simple("1234567890123".to_owned()))
-        );
-        assert_eq!(
-            conn.read_frame().await.unwrap(),
-            Some(Frame::Simple("abcdefghijklm".to_owned()))
-        );
+        assert_eq!(conn.read_frame().await.unwrap(), Some(Frame::Simple("1234567890123".to_owned())));
+        assert_eq!(conn.read_frame().await.unwrap(), Some(Frame::Simple("abcdefghijklm".to_owned())));
 
         // A single 17-byte frame must be rejected.
         client.write_all(b"+12345678901234\r\n").await.unwrap();

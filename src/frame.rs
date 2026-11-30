@@ -1,6 +1,6 @@
-use std::{fmt::Display, io::Cursor};
+use std::io::Cursor;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 /// A single RESP2 protocol Frame. A Frame is a single discrete unit of data transmitted between
@@ -38,11 +38,22 @@ impl From<anyhow::Error> for Error {
     }
 }
 
-impl Error {
-    /// Wrapper around `Other(...)` boilerplate.
-    fn other(msg: impl Display) -> Self {
-        Error::Other(anyhow!("{msg}"))
-    }
+/// Convenience macro to construct an `Error::Other` variant from a format string
+/// and optional arguments (backed by `anyhow::anyhow!`).
+#[macro_export]
+macro_rules! other {
+    ($($args:tt)+) => {
+        $crate::frame::Error::Other(anyhow::anyhow!($($args)+))
+    };
+}
+
+/// Convenience macro to early-return an `Err(Error::Other(...))` from the current function,
+/// accepting the same formatting arguments as `other!`.
+#[macro_export]
+macro_rules! bail_other {
+    ($($args:tt)+) => {
+        return Err($crate::other!($($args)+))
+    };
 }
 
 impl Frame {
@@ -75,7 +86,7 @@ impl Frame {
             b':' => _ = get_decimal(src)?,
             b'$' => {
                 match get_decimal(src)? {
-                    len if len < -1 => return Err(Error::other("invalid payload")),
+                    len if len < -1 => bail_other!("invalid payload"),
                     -1 => {}
                     len if len >= 0 => {
                         skip(src, usize::try_from(len).unwrap())?;
@@ -85,7 +96,7 @@ impl Frame {
                 };
             }
             b'*' => match get_decimal(src)? {
-                len if len < -1 => return Err(Error::other("invalid payload")),
+                len if len < -1 => bail_other!("invalid payload"),
                 -1 => {}
                 len if len >= 0 => {
                     for _ in 0..len {
@@ -94,7 +105,7 @@ impl Frame {
                 }
                 _ => unreachable!("how did we even get here?"),
             },
-            _ => return Err(Error::other("unsupported type")),
+            _ => return Err(other!("unsupported type")),
         }
         Ok(())
     }
@@ -114,7 +125,7 @@ impl Frame {
             ident @ (b'+' | b'-') => {
                 let line = get_line(src)?;
                 let Ok(valid_str) = str::from_utf8(line) else {
-                    return Err(Error::other("not valid utf-8"));
+                    bail_other!("not valid utf-8")
                 };
                 if ident == b'+' {
                     Ok(Frame::Simple(valid_str.into()))
@@ -127,7 +138,7 @@ impl Frame {
                 Ok(Frame::Integer(decimal))
             }
             b'$' => match get_decimal(src)? {
-                len if len < -1 => Err(Error::other("invalid payload")),
+                len if len < -1 => Err(other!("invalid payload")),
                 -1 => Ok(Frame::Null),
                 len if len >= 0 => {
                     let len = usize::try_from(len).expect("should be valid usize");
@@ -143,7 +154,7 @@ impl Frame {
                 _ => unreachable!("how did we even get here?"),
             },
             b'*' => match get_decimal(src)? {
-                len if len < -1 => Err(Error::other("invalid payload")),
+                len if len < -1 => Err(other!("invalid payload")),
                 -1 => Ok(Frame::Null),
                 len if len >= 0 => {
                     let len = usize::try_from(len).expect("should be valid usize");
@@ -155,7 +166,7 @@ impl Frame {
                 }
                 _ => unreachable!("how did we even get here?"),
             },
-            _ => Err(Error::other("unsupported type")),
+            _ => bail_other!("unsupported type"),
         }
     }
 
@@ -250,7 +261,7 @@ fn get_line<'a>(src: &mut Cursor<&'a [u8]>) -> Result<&'a [u8], Error> {
 fn get_decimal(src: &mut Cursor<&[u8]>) -> Result<i64, Error> {
     let line = get_line(src)?;
     let utf_8 = str::from_utf8(line).context("input not utf-8")?;
-    utf_8.parse::<i64>().map_err(|err| Error::other("not valid i64: {err}"))
+    utf_8.parse::<i64>().map_err(|err| other!("not valid i64: {err}"))
 }
 
 /// Advances `src` by `n` bytes if at least `n` bytes remain; otherwise returns
@@ -277,7 +288,7 @@ fn expect_crlf(src: &mut Cursor<&[u8]>) -> Result<(), Error> {
         2.. if slice[0..2] == *b"\r\n" => {
             src.advance(2);
         }
-        _ => return Err(Error::other(format!("expected crlf; found: {:?}", &slice[0..2]))),
+        _ => bail_other!("expected crlf; found: {:?}", &slice[0..2]),
     }
     Ok(())
 }
@@ -361,8 +372,7 @@ mod tests {
             frame.encode(&mut buf);
 
             let mut cursor = Cursor::new(buf.as_ref());
-            Frame::check(&mut cursor)
-                .unwrap_or_else(|e| panic!("check failed for {frame:?}: {e:?}"));
+            Frame::check(&mut cursor).unwrap_or_else(|e| panic!("check failed for {frame:?}: {e:?}"));
             assert_eq!(
                 cursor.position(),
                 buf.len() as u64,
@@ -370,8 +380,7 @@ mod tests {
             );
 
             cursor.set_position(0);
-            let parsed = Frame::parse(&mut cursor)
-                .unwrap_or_else(|e| panic!("parse failed for {frame:?}: {e:?}"));
+            let parsed = Frame::parse(&mut cursor).unwrap_or_else(|e| panic!("parse failed for {frame:?}: {e:?}"));
             assert_eq!(parsed, frame);
             assert_eq!(
                 cursor.position(),
@@ -401,8 +410,7 @@ mod tests {
     /// bytes, and invalid UTF-8 sequences must pass through untouched.
     #[test]
     fn bulk_string_is_binary_safe() {
-        let cases: &[(&[u8], &[u8])] =
-            &[(b"$6\r\nab\r\ncd\r\n", b"ab\r\ncd"), (b"$4\r\n\x00\xff\r\n\r\n", b"\x00\xff\r\n")];
+        let cases: &[(&[u8], &[u8])] = &[(b"$6\r\nab\r\ncd\r\n", b"ab\r\ncd"), (b"$4\r\n\x00\xff\r\n\r\n", b"\x00\xff\r\n")];
 
         for (raw, expected_payload) in cases {
             let mut cursor = Cursor::new(*raw);
@@ -455,10 +463,7 @@ mod tests {
     #[test]
     fn pipelined_frames_and_nonzero_cursor_offset() {
         let frames = [
-            Frame::Array(vec![
-                Frame::Bulk(Bytes::from_static(b"PING")),
-                Frame::Bulk(Bytes::from_static(b"hi")),
-            ]),
+            Frame::Array(vec![Frame::Bulk(Bytes::from_static(b"PING")), Frame::Bulk(Bytes::from_static(b"hi"))]),
             Frame::Integer(7),
             Frame::Bulk(Bytes::from_static(b"ok")),
         ];
