@@ -2,7 +2,10 @@ use std::io::Cursor;
 
 use anyhow::Context;
 use bytes::{Buf, BytesMut};
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 
 use crate::{
     bail_other,
@@ -66,10 +69,25 @@ impl Connection {
     /// `tokio::select!` branch), all bytes already read from the socket remain
     /// intact in `self.read_buf` for the next call.
     pub async fn read_frame(&mut self) -> Result<Option<Frame>, Error> {
-        todo!(
-            "loop: parse_frame() first; guard incomplete len >= max_frame_size; \
-             read_buf from stream; handle EOF (clean vs mid-frame)"
-        )
+        loop {
+            if let frame @ Some(_) = self.parse_frame()? {
+                return Ok(frame);
+            }
+            if self.read_buffer.len() >= self.max_frame_size {
+                bail_other!("frame exceeds max size")
+            }
+            let bytes_read = self
+                .stream
+                .read_buf(&mut self.read_buffer)
+                .await
+                .context("reading stream into buffer failed")?;
+            if bytes_read == 0 {
+                if self.read_buffer.is_empty() {
+                    return Ok(None);
+                }
+                bail_other!("connection was dropped mid delivery")
+            }
+        }
     }
 
     /// Encodes `frame` into the internal write buffer and flushes it completely
@@ -79,7 +97,14 @@ impl Connection {
     /// This method is **not** cancel-safe: dropping it after a partial socket
     /// write may leave a truncated frame on the wire.
     pub async fn write_frame(&mut self, frame: &Frame) -> Result<(), Error> {
-        todo!("clear write_buf, encode frame into write_buf, write_all_buf, flush")
+        self.write_buffer.clear();
+        frame.encode(&mut self.write_buffer);
+        self.stream
+            .write_all_buf(&mut self.write_buffer)
+            .await
+            .context("writing buffer to stream failed")?;
+        self.stream.flush().await.context("flushing data to stream")?;
+        Ok(())
     }
 
     /// Attempts to validate and parse a single frame from the front of
