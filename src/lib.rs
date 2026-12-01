@@ -2,6 +2,7 @@
 
 pub mod connection;
 pub mod frame;
+pub mod tests;
 
 /// Convenience macro to construct an `Error::Other` variant from a format string
 /// and optional arguments (backed by `anyhow::anyhow!`).
