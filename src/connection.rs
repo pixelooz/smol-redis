@@ -12,6 +12,9 @@ use crate::{
     frame::{Error, Frame},
 };
 
+/// Maximum write buffer capacity allowed (8 Kib) if default is ever exceeded.
+const MAX_RETAINED_WRITE_BUF_LEN: usize = 8 * 1024;
+
 /// Initial capacity (4 KiB) for both read and write buffers.
 const DEFAULT_BUF_CAPACITY: usize = 4 * 1024;
 
@@ -90,8 +93,8 @@ impl Connection {
         }
     }
 
-    /// Encodes `frame` into the internal write buffer and flushes it completely
-    /// to the underlying TCP stream.
+    /// Encodes `frame` into the internal write buffer and flushes it completely to the underlying
+    /// TCP stream.
     ///
     /// # Cancellation Safety
     /// This method is **not** cancel-safe: dropping it after a partial socket
@@ -104,16 +107,21 @@ impl Connection {
             .await
             .context("writing buffer to stream failed")?;
         self.stream.flush().await.context("flushing data to stream")?;
+
+        // ! NOTE: This could be taken care of better if we keep track of how often capacity
+        // is exceeded, but ehh.
+        if self.write_buffer.capacity() > MAX_RETAINED_WRITE_BUF_LEN {
+            self.write_buffer = BytesMut::with_capacity(DEFAULT_BUF_CAPACITY);
+        }
         Ok(())
     }
 
-    /// Attempts to validate and parse a single frame from the front of
-    /// `self.read_buf` without performing I/O.
+    /// Attempts to validate and parse a single frame from the front of `self.read_buf` without
+    /// performing I/O.
     ///
     /// - `Ok(Some(frame))`: Complete frame parsed and consumed from `read_buf`
     ///   (with wire length `<= self.max_frame_size`).
-    /// - `Ok(None)`: Buffer contains an incomplete frame prefix; caller must
-    ///   read more bytes.
+    /// - `Ok(None)`: Buffer contains an incomplete frame prefix; caller must read more bytes.
     /// - `Err(_)`: Protocol error or complete frame exceeding `max_frame_size`.
     fn parse_frame(&mut self) -> Result<Option<Frame>, Error> {
         let mut cursor = Cursor::new(&self.read_buffer[..]);
