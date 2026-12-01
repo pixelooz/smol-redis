@@ -3,6 +3,8 @@ use std::io::Cursor;
 use anyhow::Context;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+use crate::{bail_other, other};
+
 /// A single RESP2 protocol Frame. A Frame is a single discrete unit of data transmitted between
 /// the server and the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,24 +38,6 @@ impl From<anyhow::Error> for Error {
     fn from(err: anyhow::Error) -> Self {
         Self::Other(err)
     }
-}
-
-/// Convenience macro to construct an `Error::Other` variant from a format string
-/// and optional arguments (backed by `anyhow::anyhow!`).
-#[macro_export]
-macro_rules! other {
-    ($($args:tt)+) => {
-        $crate::frame::Error::Other(anyhow::anyhow!($($args)+))
-    };
-}
-
-/// Convenience macro to early-return an `Err(Error::Other(...))` from the current function,
-/// accepting the same formatting arguments as `other!`.
-#[macro_export]
-macro_rules! bail_other {
-    ($($args:tt)+) => {
-        return Err($crate::other!($($args)+))
-    };
 }
 
 impl Frame {
