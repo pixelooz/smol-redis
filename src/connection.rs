@@ -106,7 +106,10 @@ impl Connection {
             .write_all_buf(&mut self.write_buffer)
             .await
             .context("writing buffer to stream failed")?;
-        self.stream.flush().await.context("flushing data to stream")?;
+        self.stream
+            .flush()
+            .await
+            .context("flushing data to stream")?;
 
         // ! NOTE: This could be taken care of better if we keep track of how often capacity
         // is exceeded, but ehh.
@@ -137,7 +140,10 @@ impl Connection {
         cursor.set_position(0);
         let frame = Frame::parse(&mut cursor)?;
         // cursors from parse and check should arrive at the same location.
-        debug_assert_eq!(cursor.position(), u64::try_from(length).context("failed conversion")?);
+        debug_assert_eq!(
+            cursor.position(),
+            u64::try_from(length).context("failed conversion")?
+        );
         self.read_buffer.advance(length);
         Ok(Some(frame))
     }

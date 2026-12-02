@@ -245,7 +245,9 @@ fn get_line<'a>(src: &mut Cursor<&'a [u8]>) -> Result<&'a [u8], Error> {
 fn get_decimal(src: &mut Cursor<&[u8]>) -> Result<i64, Error> {
     let line = get_line(src)?;
     let utf_8 = str::from_utf8(line).context("input not utf-8")?;
-    utf_8.parse::<i64>().map_err(|err| other!("not valid i64: {err}"))
+    utf_8
+        .parse::<i64>()
+        .map_err(|err| other!("not valid i64: {err}"))
 }
 
 /// Advances `src` by `n` bytes if at least `n` bytes remain; otherwise returns
