@@ -1,5 +1,6 @@
 #![allow(dead_code, unused_variables)]
 
+pub mod concepts;
 pub mod connection;
 pub mod frame;
 pub mod tests;
