@@ -2,6 +2,7 @@
 
 pub mod concepts;
 pub mod connection;
+pub mod db;
 pub mod frame;
 pub mod tests;
 
