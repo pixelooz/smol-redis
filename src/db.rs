@@ -14,7 +14,7 @@ pub const PUBSUB_CHANNEL_CAPACITY: usize = 128;
 
 /// Stored Redis value (1-variant seam for Phase 2 Hash/List/ZSet expansion).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Value {
+pub(crate) enum Value {
     String(Bytes),
 }
 
@@ -41,7 +41,7 @@ struct Entry {
 /// [`Db::with_state`], enabling atomic multi-command batches and point-in-time
 /// snapshots in later phases without mutex re-entrancy.
 #[derive(Debug, Default)]
-struct DbState {
+pub(crate) struct DbState {
     entries: HashMap<String, Entry>,
     expirations: BTreeSet<(Instant, String)>,
 }
@@ -219,7 +219,7 @@ impl Db {
     /// If `f` installs an expiration strictly earlier than the previous
     /// earliest expiration (or the first expiration when none existed), wakes
     /// the background purge task **after** releasing the mutex.
-    fn with_state<F, R>(&self, f: F) -> R
+    pub(crate) fn with_state<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut DbState) -> R,
     {
@@ -300,11 +300,34 @@ async fn purge_expired_tasks(weak: Weak<DbInner>, notify: Arc<Notify>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use super::*;
 
-    use bytes::Bytes;
+    #[tokio::test]
+    async fn lazy_eviction_handles_all_operations_without_background_task() {
+        // Test DbState directly so NO background purge task is running.
+        let mut state = DbState::default();
+        let short = Some(Duration::from_millis(25));
 
-    use crate::db::Db;
+        for key in ["a", "b", "c", "d", "e"] {
+            state.set(key.to_owned(), Bytes::from_static(b"42"), short);
+        }
+        assert_eq!(state.len(), 5);
+        assert_eq!(state.expirations_len(), 5);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(state.get("a"), None);
+        assert!(!state.exists("b"));
+        // Expired key must NOT count as deleted.
+        assert!(!state.del("c"));
+        assert_eq!(state.ttl("d"), Ttl::Missing);
+        // Expired key treated as missing on INCR -> starts at 1 with no TTL.
+        assert_eq!(state.incr_by("e", 1).unwrap(), 1);
+        assert_eq!(state.ttl("e"), Ttl::NoExpiry);
+
+        assert_eq!(state.len(), 1);
+        assert_eq!(state.expirations_len(), 0);
+    }
 
     #[tokio::test]
     async fn dropping_last_db_handle_stops_background_purge_task() {
@@ -316,10 +339,16 @@ mod tests {
         // Purge task must NOT hold a strong Arc<DbInner> while parked.
         assert_eq!(Arc::strong_count(&db.inner), 1);
 
+        // Held by: db.inner + purge_expired_tasks + this test.
+        let notify = Arc::clone(&db.inner.ttl_notify);
+        assert_eq!(Arc::strong_count(&notify), 3);
+
         let weak = Arc::downgrade(&db.inner);
         drop(db);
         tokio::time::sleep(Duration::from_millis(15)).await;
 
         assert!(weak.upgrade().is_none());
+        // Drops 3 -> 2 on DbInner::drop, then 2 -> 1 only once purge_expired_tasks exits.
+        assert_eq!(Arc::strong_count(&notify), 1);
     }
 }

@@ -7,8 +7,8 @@ mod tests {
 
     use crate::db::{Db, PUBSUB_CHANNEL_CAPACITY, Ttl};
 
-    #[test]
-    fn kv_set_get_overwrite_del_exists() {
+    #[tokio::test]
+    async fn kv_set_get_overwrite_del_exists() {
         let db = Db::new();
 
         assert_eq!(db.get("k"), None);
@@ -30,105 +30,78 @@ mod tests {
         assert_eq!(db.len(), 0);
     }
 
-    #[test]
-    fn incr_by_missing_existing_negative_and_preserves_ttl() {
-        let state = Db::new();
+    #[tokio::test]
+    async fn incr_by_missing_existing_negative_and_preserves_ttl() {
+        let db = Db::new();
 
-        assert_eq!(state.incr_by("c", 1).unwrap(), 1);
-        assert_eq!(state.get("c"), Some(Bytes::from_static(b"1")));
-        assert_eq!(state.ttl("c"), Ttl::NoExpiry);
+        assert_eq!(db.incr_by("c", 1).unwrap(), 1);
+        assert_eq!(db.get("c"), Some(Bytes::from_static(b"1")));
+        assert_eq!(db.ttl("c"), Ttl::NoExpiry);
 
-        assert_eq!(state.incr_by("c", -1).unwrap(), 0);
-        assert_eq!(state.incr_by("c", -1).unwrap(), -1);
-        assert_eq!(state.get("c"), Some(Bytes::from_static(b"-1")));
+        assert_eq!(db.incr_by("c", -1).unwrap(), 0);
+        assert_eq!(db.incr_by("c", -1).unwrap(), -1);
+        assert_eq!(db.get("c"), Some(Bytes::from_static(b"-1")));
 
         // TTL must survive INCR/DECR on an existing live key.
-        state.set("with_ttl".to_owned(), Bytes::from_static(b"10"), Some(Duration::from_secs(10)));
-        assert_eq!(state.incr_by("with_ttl", 1).unwrap(), 11);
-        assert!(matches!(state.ttl("with_ttl"), Ttl::Seconds(9..=10)));
-        assert_eq!(state.expiration_count(), 1);
-    }
-
-    #[test]
-    fn incr_by_rejects_invalid_values_and_overflow_without_mutating() {
-        let state = Db::new();
-
-        for bad in [b"abc".as_slice(), b"", b" 1", b"1 ", b"+5", b"1.5"] {
-            state.set("bad".to_owned(), Bytes::copy_from_slice(bad), None);
-            assert!(state.incr_by("bad", 1).is_err(), "expected error for {bad:?}");
-            assert_eq!(state.get("bad"), Some(Bytes::copy_from_slice(bad)));
-        }
-
-        // i64::MAX overflow preserves value and TTL.
-        state.set("max".to_owned(), Bytes::from(i64::MAX.to_string()), Some(Duration::from_secs(10)));
-        assert!(state.incr_by("max", 1).is_err());
-        assert_eq!(state.get("max"), Some(Bytes::from(i64::MAX.to_string())));
-        assert!(matches!(state.ttl("max"), Ttl::Seconds(9..=10)));
-
-        // i64::MIN underflow preserves value.
-        state.set("min".to_owned(), Bytes::from(i64::MIN.to_string()), None);
-        assert!(state.incr_by("min", -1).is_err());
-        assert_eq!(state.get("min"), Some(Bytes::from(i64::MIN.to_string())));
+        db.set("with_ttl".to_owned(), Bytes::from_static(b"10"), Some(Duration::from_secs(10)));
+        assert_eq!(db.incr_by("with_ttl", 1).unwrap(), 11);
+        assert!(matches!(db.ttl("with_ttl"), Ttl::Seconds(9..=10)));
+        assert_eq!(db.expiration_count(), 1);
     }
 
     #[tokio::test]
-    async fn lazy_eviction_handles_all_operations_without_background_task() {
-        // Test DbState directly so NO background purge task is running.
-        let state = Db::new();
-        let short = Some(Duration::from_millis(25));
+    async fn incr_by_rejects_invalid_values_and_overflow_without_mutating() {
+        let db = Db::new();
 
-        for key in ["a", "b", "c", "d", "e"] {
-            state.set(key.to_owned(), Bytes::from_static(b"42"), short);
+        for bad in [b"abc".as_slice(), b"", b" 1", b"1 ", b"+5", b"1.5"] {
+            db.set("bad".to_owned(), Bytes::copy_from_slice(bad), None);
+            assert!(db.incr_by("bad", 1).is_err(), "expected error for {bad:?}");
+            assert_eq!(db.get("bad"), Some(Bytes::copy_from_slice(bad)));
         }
-        assert_eq!(state.len(), 5);
-        assert_eq!(state.expiration_count(), 5);
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // i64::MAX overflow preserves value and TTL.
+        db.set("max".to_owned(), Bytes::from(i64::MAX.to_string()), Some(Duration::from_secs(10)));
+        assert!(db.incr_by("max", 1).is_err());
+        assert_eq!(db.get("max"), Some(Bytes::from(i64::MAX.to_string())));
+        assert!(matches!(db.ttl("max"), Ttl::Seconds(9..=10)));
 
-        assert_eq!(state.get("a"), None);
-        assert!(!state.exists("b"));
-        // Expired key must NOT count as deleted.
-        assert!(!state.del("c"));
-        assert_eq!(state.ttl("d"), Ttl::Missing);
-        // Expired key treated as missing on INCR -> starts at 1 with no TTL.
-        assert_eq!(state.incr_by("e", 1).unwrap(), 1);
-        assert_eq!(state.ttl("e"), Ttl::NoExpiry);
-
-        assert_eq!(state.len(), 1);
-        assert_eq!(state.expiration_count(), 0);
+        // i64::MIN underflow preserves value.
+        db.set("min".to_owned(), Bytes::from(i64::MIN.to_string()), None);
+        assert!(db.incr_by("min", -1).is_err());
+        assert_eq!(db.get("min"), Some(Bytes::from(i64::MIN.to_string())));
     }
 
-    #[test]
-    fn expire_semantics_and_expiration_index_hygiene() {
-        let state = Db::new();
+    #[tokio::test]
+    async fn expire_semantics_and_expiration_index_hygiene() {
+        let db = Db::new();
 
-        assert!(!state.expire("missing", Duration::from_secs(5)));
-        assert!(!state.expire("missing", Duration::ZERO));
+        assert!(!db.expire("missing", Duration::from_secs(5)));
+        assert!(!db.expire("missing", Duration::ZERO));
 
-        state.set("k".to_owned(), Bytes::from_static(b"v"), None);
-        assert_eq!(state.ttl("k"), Ttl::NoExpiry);
+        db.set("k".to_owned(), Bytes::from_static(b"v"), None);
+        assert_eq!(db.ttl("k"), Ttl::NoExpiry);
 
-        assert!(state.expire("k", Duration::from_secs(10)));
-        assert!(matches!(state.ttl("k"), Ttl::Seconds(9..=10)));
-        assert_eq!(state.expiration_count(), 1);
+        assert!(db.expire("k", Duration::from_secs(10)));
+        assert!(matches!(db.ttl("k"), Ttl::Seconds(9..=10)));
+        assert_eq!(db.expiration_count(), 1);
 
         // Updating TTL must replace (not leak) the old expiration tuple.
-        assert!(state.expire("k", Duration::from_secs(20)));
-        assert!(matches!(state.ttl("k"), Ttl::Seconds(19..=20)));
-        assert_eq!(state.expiration_count(), 1);
+        assert!(db.expire("k", Duration::from_secs(20)));
+        assert!(matches!(db.ttl("k"), Ttl::Seconds(19..=20)));
+        assert_eq!(db.expiration_count(), 1);
 
         // Overwriting without TTL must clear the expiration tuple.
-        state.set("k".to_owned(), Bytes::from_static(b"v2"), None);
-        assert_eq!(state.ttl("k"), Ttl::NoExpiry);
-        assert_eq!(state.expiration_count(), 0);
+        db.set("k".to_owned(), Bytes::from_static(b"v2"), None);
+        assert_eq!(db.ttl("k"), Ttl::NoExpiry);
+        assert_eq!(db.expiration_count(), 0);
 
         // EXPIRE with Duration::ZERO immediately deletes an existing live key.
-        assert!(state.expire("k", Duration::from_secs(10)));
-        assert!(state.expire("k", Duration::ZERO));
-        assert!(!state.exists("k"));
-        assert_eq!(state.len(), 0);
-        assert_eq!(state.expiration_count(), 0);
-        assert!(!state.expire("k", Duration::ZERO));
+        assert!(db.expire("k", Duration::from_secs(10)));
+        assert!(db.expire("k", Duration::ZERO));
+        assert!(!db.exists("k"));
+        assert_eq!(db.len(), 0);
+        assert_eq!(db.expiration_count(), 0);
+        assert!(!db.expire("k", Duration::ZERO));
     }
 
     #[tokio::test]
@@ -139,9 +112,8 @@ mod tests {
         // Do NOT touch the key via get/exists; wait for active purge.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let (entries_len, exp_len) = (db.len(), db.expiration_count());
-        assert_eq!(entries_len, 0);
-        assert_eq!(exp_len, 0);
+        assert_eq!(db.len(), 0);
+        assert_eq!(db.expiration_count(), 0);
     }
 
     #[tokio::test]
@@ -156,9 +128,8 @@ mod tests {
         db.set("short".to_owned(), Bytes::from_static(b"go"), Some(Duration::from_millis(35)));
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let (entries_len, exp_len) = (db.len(), db.expiration_count());
-        assert_eq!(entries_len, 1);
-        assert_eq!(exp_len, 1);
+        assert_eq!(db.len(), 1);
+        assert_eq!(db.expiration_count(), 1);
         assert_eq!(db.get("long"), Some(Bytes::from_static(b"stay")));
     }
 
@@ -194,13 +165,13 @@ mod tests {
         drop(rx1);
         drop(rx2);
         db.prune_channel("news");
-        assert!(db.channel_count() == 0);
+        assert_eq!(db.channel_count(), 0);
         assert_eq!(db.publish("news", Bytes::from_static(b"late")), 0);
 
         // Even without explicit prune, publish removes a dead channel entry.
         drop(rx3);
         assert_eq!(db.publish("other", Bytes::from_static(b"late")), 0);
-        assert!(db.channel_count() == 0);
+        assert_eq!(db.channel_count(), 0);
     }
 
     #[tokio::test]
