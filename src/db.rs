@@ -41,7 +41,7 @@ struct Entry {
 /// [`Db::with_state`], enabling atomic multi-command batches and point-in-time
 /// snapshots in later phases without mutex re-entrancy.
 #[derive(Debug, Default)]
-pub(crate) struct DbState {
+struct DbState {
     entries: HashMap<String, Entry>,
     expirations: BTreeSet<(Instant, String)>,
 }
@@ -178,9 +178,9 @@ impl DbState {
     }
 }
 
-pub(crate) struct DbInner {
+struct DbInner {
     state: Mutex<DbState>,
-    pub(crate) pub_sub: Mutex<HashMap<String, broadcast::Sender<Bytes>>>,
+    pub_sub: Mutex<HashMap<String, broadcast::Sender<Bytes>>>,
     ttl_notify: Arc<Notify>,
 }
 
@@ -196,7 +196,7 @@ impl Drop for DbInner {
 /// Pub/Sub channel registry.
 #[derive(Clone)]
 pub struct Db {
-    pub(crate) inner: Arc<DbInner>,
+    inner: Arc<DbInner>,
 }
 
 impl Default for Db {
@@ -211,7 +211,7 @@ impl Db {
     /// Must be called from within a Tokio runtime. When the last `Db` clone is
     /// dropped, the background purge task terminates automatically.
     pub fn new() -> Self {
-        todo!("build Arc<DbInner>, spawn purge_expired_tasks with Weak + Notify, return Db")
+        unimplemented!()
     }
 
     /// Executes `f` synchronously with exclusive access to [`DbState`].
@@ -219,11 +219,27 @@ impl Db {
     /// If `f` installs an expiration strictly earlier than the previous
     /// earliest expiration (or the first expiration when none existed), wakes
     /// the background purge task **after** releasing the mutex.
-    pub(crate) fn with_state<F, R>(&self, f: F) -> R
+    fn with_state<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut DbState) -> R,
     {
         todo!("lock state, record before/after next_expiration, drop lock, conditionally notify")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.state.lock().expect("poisoned").entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.state.lock().expect("poisoned").entries.len()
+    }
+
+    pub fn expiration_count(&self) -> usize {
+        self.inner.state.lock().expect("poisoned").expirations.len()
+    }
+
+    pub fn channel_count(&self) -> usize {
+        self.inner.pub_sub.lock().expect("poisoned").len()
     }
 
     pub fn get(&self, key: &str) -> Option<Bytes> {
@@ -280,4 +296,30 @@ impl Db {
 /// `.await` points.
 async fn purge_expired_tasks(weak: Weak<DbInner>, notify: Arc<Notify>) {
     todo!("loop: upgrade Weak, purge_expired under lock, drop Arc, sleep_until/notified select!")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use bytes::Bytes;
+
+    use crate::db::Db;
+
+    #[tokio::test]
+    async fn dropping_last_db_handle_stops_background_purge_task() {
+        let db = Db::new();
+        db.set("k".to_owned(), Bytes::from_static(b"v"), Some(Duration::from_secs(60)));
+        // Let the purge task park on sleep_until.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Purge task must NOT hold a strong Arc<DbInner> while parked.
+        assert_eq!(Arc::strong_count(&db.inner), 1);
+
+        let weak = Arc::downgrade(&db.inner);
+        drop(db);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        assert!(weak.upgrade().is_none());
+    }
 }
