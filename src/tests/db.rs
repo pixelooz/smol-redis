@@ -43,7 +43,11 @@ mod tests {
         assert_eq!(db.get("c"), Some(Bytes::from_static(b"-1")));
 
         // TTL must survive INCR/DECR on an existing live key.
-        db.set("with_ttl".to_owned(), Bytes::from_static(b"10"), Some(Duration::from_secs(10)));
+        db.set(
+            "with_ttl".to_owned(),
+            Bytes::from_static(b"10"),
+            Some(Duration::from_secs(10)),
+        );
         assert_eq!(db.incr_by("with_ttl", 1).unwrap(), 11);
         assert!(matches!(db.ttl("with_ttl"), Ttl::Seconds(9..=10)));
         assert_eq!(db.expiration_count(), 1);
@@ -60,7 +64,11 @@ mod tests {
         }
 
         // i64::MAX overflow preserves value and TTL.
-        db.set("max".to_owned(), Bytes::from(i64::MAX.to_string()), Some(Duration::from_secs(10)));
+        db.set(
+            "max".to_owned(),
+            Bytes::from(i64::MAX.to_string()),
+            Some(Duration::from_secs(10)),
+        );
         assert!(db.incr_by("max", 1).is_err());
         assert_eq!(db.get("max"), Some(Bytes::from(i64::MAX.to_string())));
         assert!(matches!(db.ttl("max"), Ttl::Seconds(9..=10)));
@@ -107,7 +115,11 @@ mod tests {
     #[tokio::test]
     async fn active_background_purge_evicts_unaccessed_keys() {
         let db = Db::new();
-        db.set("ephemeral".to_owned(), Bytes::from_static(b"bye"), Some(Duration::from_millis(35)));
+        db.set(
+            "ephemeral".to_owned(),
+            Bytes::from_static(b"bye"),
+            Some(Duration::from_millis(35)),
+        );
 
         // Do NOT touch the key via get/exists; wait for active purge.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -121,11 +133,19 @@ mod tests {
         let db = Db::new();
 
         // First park the purge task on a long 60s deadline.
-        db.set("long".to_owned(), Bytes::from_static(b"stay"), Some(Duration::from_secs(60)));
+        db.set(
+            "long".to_owned(),
+            Bytes::from_static(b"stay"),
+            Some(Duration::from_secs(60)),
+        );
         tokio::time::sleep(Duration::from_millis(15)).await;
 
         // Now insert a much shorter deadline; Notify must wake and reschedule.
-        db.set("short".to_owned(), Bytes::from_static(b"go"), Some(Duration::from_millis(35)));
+        db.set(
+            "short".to_owned(),
+            Bytes::from_static(b"go"),
+            Some(Duration::from_millis(35)),
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         assert_eq!(db.len(), 1);
@@ -137,7 +157,11 @@ mod tests {
     async fn active_purge_does_not_evict_overwritten_persistent_key() {
         let db = Db::new();
 
-        db.set("k".to_owned(), Bytes::from_static(b"temp"), Some(Duration::from_millis(35)));
+        db.set(
+            "k".to_owned(),
+            Bytes::from_static(b"temp"),
+            Some(Duration::from_millis(35)),
+        );
         db.set("k".to_owned(), Bytes::from_static(b"persist"), None);
 
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -185,6 +209,9 @@ mod tests {
         }
 
         assert_eq!(rx.recv().await, Err(RecvError::Lagged(overflow as u64)));
-        assert_eq!(rx.recv().await.unwrap(), Bytes::from(format!("msg-{overflow}")));
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            Bytes::from(format!("msg-{overflow}"))
+        );
     }
 }

@@ -1,11 +1,15 @@
 use std::collections::{BTreeSet, HashMap};
+use std::mem;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::Context;
 use bytes::Bytes;
 use tokio::sync::{Notify, broadcast};
 use tokio::time::Instant;
+
+use crate::bail_other;
+use crate::frame::Error;
 
 /// Bounded per-channel capacity for Pub/Sub broadcasts.
 /// Slow subscribers that fall behind by more than this many messages observe
@@ -64,18 +68,27 @@ impl DbState {
     /// If `key` previously had an expiration, its old entry in `expirations`
     /// MUST be removed before inserting any new expiration.
     pub(crate) fn set(&mut self, key: String, value: Bytes, ttl: Option<Duration>) {
-        self.remove_if_expired(&key);
-        let expires_at = match ttl {
-            Some(ttl) => Instant::now().checked_add(ttl),
-            None => None,
-        };
+        let new_expire = ttl.and_then(|dur| Instant::now().checked_add(dur));
         let entry = Entry {
             value: Value::String(value),
-            expires_at,
+            expires_at: new_expire,
         };
-        self.entries.insert(key.clone(), entry);
-        if let Some(expiration) = expires_at {
-            self.expirations.insert((expiration, key));
+        let old_expire = self
+            .entries
+            .insert(key.clone(), entry)
+            .and_then(|old| old.expires_at);
+        match (new_expire, old_expire) {
+            (Some(new), Some(old)) => {
+                self.expirations.remove(&(old, key.clone()));
+                self.expirations.insert((new, key));
+            }
+            (None, None) => {}
+            (None, Some(old)) => {
+                self.expirations.remove(&(old, key));
+            }
+            (Some(new), None) => {
+                self.expirations.insert((new, key));
+            }
         }
     }
 
@@ -112,8 +125,28 @@ impl DbState {
     /// - Strict base-10 signed integer parsing: reject non-UTF8, whitespace,
     ///   leading `'+'`, non-digits, or out-of-range values without mutating.
     /// - Checked arithmetic: reject `i64` overflow/underflow without mutating.
-    pub(crate) fn incr_by(&mut self, key: &str, delta: i64) -> Result<i64> {
-        todo!("lazy-evict, parse strict i64, checked_add, update value preserving TTL")
+    pub(crate) fn incr_by(&mut self, key: &str, delta: i64) -> Result<i64, Error> {
+        self.remove_if_expired(key);
+        match self.entries.get_mut(key) {
+            None => {
+                let entry = Entry {
+                    value: Value::String(Bytes::from(delta.to_string())),
+                    expires_at: None,
+                };
+                self.entries.insert(key.to_owned(), entry);
+                Ok(delta)
+            }
+            Some(entry) => {
+                let current = match &entry.value {
+                    Value::String(bytes) => parse_i64_from_bytes(bytes)?,
+                };
+                let total = current
+                    .checked_add(delta)
+                    .context("incr/decr causes overflow/underflow")?;
+                entry.value = Value::String(Bytes::from(total.to_string()));
+                Ok(total)
+            }
+        }
     }
 
     /// Sets a relative expiration on an existing live `key`.
@@ -124,8 +157,44 @@ impl DbState {
     ///   old expiration tuple) and returns `true`.
     /// - Otherwise replaces any prior expiration tuple with `Instant::now() + ttl`
     ///   and returns `true`.
-    pub(crate) fn expire(&mut self, key: &str, ttl: Duration) -> bool {
-        todo!("lazy-evict; handle missing, zero-duration immediate delete, or expiration update")
+    pub(crate) fn expire(&mut self, key: &str, dur: Duration) -> bool {
+        if self.remove_if_expired(key) {
+            return false;
+        }
+        if dur.is_zero() {
+            return match self.entries.remove_entry(key) {
+                Some((key, entry)) => {
+                    if let Some(expires_at) = entry.expires_at {
+                        self.expirations.remove(&(expires_at, key));
+                    }
+                    true
+                }
+                None => false,
+            };
+        }
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        let new_expire = Instant::now().checked_add(dur);
+        let old_expire = mem::replace(&mut entry.expires_at, new_expire);
+        match (new_expire, old_expire) {
+            (Some(new), Some(old)) => {
+                let mut tuple = (old, key.to_owned());
+                self.expirations.remove(&tuple);
+                tuple.0 = new;
+                self.expirations.insert(tuple);
+            }
+            (None, None) => {}
+            (None, Some(old)) => {
+                let tuple = (old, key.to_owned());
+                self.expirations.remove(&tuple);
+            }
+            (Some(new), None) => {
+                let tuple = (new, key.to_owned());
+                self.expirations.insert(tuple);
+            }
+        }
+        true
     }
 
     /// Returns the [`Ttl`] status of `key` (lazily evicting if expired).
@@ -133,12 +202,24 @@ impl DbState {
     /// Remaining duration is rounded to the nearest second:
     /// `(remaining.as_millis() + 500) / 1000`.
     pub(crate) fn ttl(&mut self, key: &str) -> Ttl {
-        todo!("lazy-evict; return Missing, NoExpiry, or rounded Seconds")
+        if self.remove_if_expired(key) {
+            return Ttl::Missing;
+        }
+        let Some(entry) = self.entries.get(key) else {
+            return Ttl::Missing;
+        };
+        let Some(expire_at) = entry.expires_at else {
+            return Ttl::NoExpiry;
+        };
+        let remaining = expire_at.saturating_duration_since(Instant::now());
+        let secs =
+            u64::try_from(remaining.as_millis().saturating_add(500) / 1000).unwrap_or(u64::MAX);
+        Ttl::Seconds(secs)
     }
 
     /// Returns the earliest scheduled expiration instant, if any (`O(1)`).
     pub(crate) fn next_expiration(&self) -> Option<Instant> {
-        todo!("self.expirations.first().map(...)")
+        self.expirations.first().map(|entry| entry.0)
     }
 
     /// Removes all entries whose expiration is `<= Instant::now()` and returns
@@ -147,7 +228,19 @@ impl DbState {
     /// Defense-in-depth: only remove a key from `entries` if its stored
     /// `expires_at` matches the popped timestamp.
     pub(crate) fn purge_expired(&mut self) -> Option<Instant> {
-        todo!("pop due tuples from expirations, verify timestamp match, remove from entries")
+        let when_scheduled = Instant::now();
+        while let Some(entry) = self.expirations.first() {
+            if entry.0 > when_scheduled {
+                return Some(entry.0);
+            }
+            let Some((expires_at_set, key)) = self.expirations.pop_first() else {
+                break;
+            };
+            if self.entries.get(&key).and_then(|ent| ent.expires_at) == Some(expires_at_set) {
+                self.entries.remove(&key);
+            }
+        }
+        None
     }
 
     /// Removes `key` from both `entries` and `expirations` if it exists and its
@@ -178,9 +271,18 @@ impl DbState {
     }
 }
 
+/// Parses bytes into i64.
+fn parse_i64_from_bytes(bytes: &Bytes) -> Result<i64, Error> {
+    let st = str::from_utf8(bytes).context("not valid utf-8")?;
+    if st.starts_with('+') {
+        bail_other!("value is not a strict integer")
+    }
+    Ok(st.parse::<i64>().context("couldn't convert to i64")?)
+}
+
 struct DbInner {
-    state: Mutex<DbState>,
     pub_sub: Mutex<HashMap<String, broadcast::Sender<Bytes>>>,
+    state: Mutex<DbState>,
     ttl_notify: Arc<Notify>,
 }
 
@@ -219,15 +321,33 @@ impl Db {
     /// If `f` installs an expiration strictly earlier than the previous
     /// earliest expiration (or the first expiration when none existed), wakes
     /// the background purge task **after** releasing the mutex.
-    pub(crate) fn with_state<F, R>(&self, f: F) -> R
+    pub(crate) fn with_state<F, R>(&self, closure: F) -> R
     where
         F: FnOnce(&mut DbState) -> R,
     {
-        todo!("lock state, record before/after next_expiration, drop lock, conditionally notify")
+        let mut state = self.inner.state.lock().expect("poisoned");
+        let before = state.next_expiration();
+        let out = closure(&mut state);
+        let after = state.next_expiration();
+        drop(state);
+        let should_notify = match (before, after) {
+            (Some(old), Some(new)) => new < old,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if should_notify {
+            self.inner.ttl_notify.notify_one();
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner.state.lock().expect("poisoned").entries.is_empty()
+        self.inner
+            .state
+            .lock()
+            .expect("poisoned")
+            .entries
+            .is_empty()
     }
 
     pub fn len(&self) -> usize {
@@ -258,7 +378,7 @@ impl Db {
         self.with_state(|s| s.exists(key))
     }
 
-    pub fn incr_by(&self, key: &str, delta: i64) -> Result<i64> {
+    pub fn incr_by(&self, key: &str, delta: i64) -> Result<i64, Error> {
         self.with_state(|s| s.incr_by(key, delta))
     }
 
@@ -272,7 +392,15 @@ impl Db {
 
     /// Subscribes to `channel`, creating the broadcast channel if needed.
     pub fn subscribe(&self, channel: &str) -> broadcast::Receiver<Bytes> {
-        todo!("lock pub_sub; subscribe to existing Sender or insert new broadcast::channel")
+        let mut pub_sub = self.inner.pub_sub.lock().expect("poisoned");
+        match pub_sub.get(channel) {
+            Some(sender) => sender.subscribe(),
+            None => {
+                let (tx, rx) = broadcast::channel(PUBSUB_CHANNEL_CAPACITY);
+                pub_sub.insert(channel.to_owned(), tx);
+                rx
+            }
+        }
     }
 
     /// Publishes `payload` to `channel` and returns the number of active
@@ -281,13 +409,27 @@ impl Db {
     /// If the channel exists in the map but has zero remaining receivers,
     /// removes the dead entry and returns `0`.
     pub fn publish(&self, channel: &str, payload: Bytes) -> usize {
-        todo!("lock pub_sub; send on Sender; prune dead entry on SendError")
+        let mut pub_sub = self.inner.pub_sub.lock().expect("poisoned");
+        if let Some(sender) = pub_sub.get(channel) {
+            match sender.send(payload) {
+                Ok(count) => return count,
+                Err(_) => {
+                    pub_sub.remove(channel);
+                }
+            }
+        }
+        0
     }
 
     /// Removes `channel` from the registry if it currently has zero active
     /// receivers (called when a subscriber unsubscribes or disconnects).
     pub fn prune_channel(&self, channel: &str) {
-        todo!("lock pub_sub; remove channel if receiver_count() == 0")
+        let mut pub_sub = self.inner.pub_sub.lock().expect("poisoned");
+        if let Some(sender) = pub_sub.get(channel)
+            && sender.receiver_count() == 0
+        {
+            pub_sub.remove(channel);
+        }
     }
 }
 
@@ -332,7 +474,11 @@ mod tests {
     #[tokio::test]
     async fn dropping_last_db_handle_stops_background_purge_task() {
         let db = Db::new();
-        db.set("k".to_owned(), Bytes::from_static(b"v"), Some(Duration::from_secs(60)));
+        db.set(
+            "k".to_owned(),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(60)),
+        );
         // Let the purge task park on sleep_until.
         tokio::time::sleep(Duration::from_millis(15)).await;
 
